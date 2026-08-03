@@ -288,3 +288,70 @@ func TestParseProxyURL_Invalid(t *testing.T) {
 		t.Error("expected error for URL with no host/scheme")
 	}
 }
+
+func TestListSessionsAndReleaseByID(t *testing.T) {
+	var deleted []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/browsers":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"success":true,"count":2,"data":[
+				{"id":"sess-a","browserInstanceId":"browser-0","status":"ACTIVE",
+				 "startedAt":"2026-01-01T00:00:00.000Z","lastActivityAt":"2026-01-01T00:01:00.000Z",
+				 "terminatedAt":null,"totalMinutes":1.5},
+				{"id":"sess-b","browserInstanceId":"browser-3","status":"IDLE",
+				 "startedAt":"2026-01-01T00:00:00.000Z","lastActivityAt":"2026-01-01T00:00:30.000Z",
+				 "terminatedAt":null,"totalMinutes":12}
+			]}`)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/browsers/"):
+			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/api/v1/browsers/"))
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := dawgsdk.NewBaas("key", dawgsdk.BaasBaseURL(srv.URL))
+	ctx := context.Background()
+
+	sessions, err := c.ListSessions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("len(sessions) = %d, want 2", len(sessions))
+	}
+	if sessions[0].ID != "sess-a" || sessions[0].BrowserInstanceID != "browser-0" {
+		t.Errorf("sessions[0] = %+v", sessions[0])
+	}
+	if sessions[1].Status != "IDLE" || sessions[1].TotalMinutes != 12 {
+		t.Errorf("sessions[1] = %+v", sessions[1])
+	}
+	if sessions[0].TerminatedAt != nil {
+		t.Errorf("terminatedAt = %v, want nil", sessions[0].TerminatedAt)
+	}
+	if sessions[0].LastActivityAt.IsZero() {
+		t.Error("lastActivityAt not parsed")
+	}
+
+	// Releasing a session we never created must work and must not panic on a
+	// nil active session.
+	for _, s := range sessions {
+		if err := c.ReleaseSession(ctx, s.ID); err != nil {
+			t.Fatalf("ReleaseSession(%s): %v", s.ID, err)
+		}
+	}
+	if len(deleted) != 2 || deleted[0] != "sess-a" || deleted[1] != "sess-b" {
+		t.Errorf("deleted = %v", deleted)
+	}
+
+	// Empty id is a no-op, not a request to /api/v1/browsers/.
+	if err := c.ReleaseSession(ctx, ""); err != nil {
+		t.Errorf("ReleaseSession(\"\"): %v", err)
+	}
+	if len(deleted) != 2 {
+		t.Errorf("empty id issued a request: %v", deleted)
+	}
+}

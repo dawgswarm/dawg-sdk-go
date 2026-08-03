@@ -183,11 +183,53 @@ func (c *Baas) Release(ctx context.Context) error {
 	if s == nil || s.SessionID == "" {
 		return nil
 	}
-	err := c.tx.do(ctx, http.MethodDelete, "/api/v1/browsers/"+s.SessionID, nil, nil)
+	return c.ReleaseSession(ctx, s.SessionID)
+}
+
+// ReleaseSession releases a browser by session id, whether or not this client
+// created it. Pair it with ListSessions to reclaim sessions whose id was lost
+// (crashed worker, restarted process) instead of waiting out the farm's
+// inactivity timeout. Clears the active session if the id matches it.
+func (c *Baas) ReleaseSession(ctx context.Context, sessionID string) error {
+	if sessionID == "" {
+		return nil
+	}
+	err := c.tx.do(ctx, http.MethodDelete, "/api/v1/browsers/"+sessionID, nil, nil)
 	c.mu.Lock()
-	c.session = nil
+	if c.session != nil && c.session.SessionID == sessionID {
+		c.session = nil
+	}
 	c.mu.Unlock()
 	return err
+}
+
+// SessionInfo describes one server-side browser session. This is account
+// state, not client state: sessions started by other processes appear here too.
+type SessionInfo struct {
+	ID                string     `json:"id"`
+	BrowserInstanceID string     `json:"browserInstanceId"`
+	Status            string     `json:"status"`
+	StartedAt         time.Time  `json:"startedAt"`
+	LastActivityAt    time.Time  `json:"lastActivityAt"`
+	TerminatedAt      *time.Time `json:"terminatedAt"`
+	TotalMinutes      float64    `json:"totalMinutes"`
+}
+
+// ListSessions returns the API key owner's live browser sessions (ACTIVE and
+// IDLE), newest first.
+//
+//	sessions, _ := c.ListSessions(ctx)
+//	for _, s := range sessions {
+//	    _ = c.ReleaseSession(ctx, s.ID)
+//	}
+func (c *Baas) ListSessions(ctx context.Context) ([]SessionInfo, error) {
+	var raw struct {
+		Data []SessionInfo `json:"data"`
+	}
+	if err := c.tx.do(ctx, http.MethodGet, "/api/v1/browsers", nil, &raw); err != nil {
+		return nil, err
+	}
+	return raw.Data, nil
 }
 
 // Close is currently a no-op. Reserved for future state teardown.
